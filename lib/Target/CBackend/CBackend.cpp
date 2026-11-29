@@ -190,6 +190,8 @@ CWriter::printTypeString(raw_ostream &Out, Type *Ty, bool isSigned) {
 
   switch (Ty->getTypeID()) {
   case Type::VoidTyID:   return Out << "void";
+  case Type::FunctionTyID:
+    return Out << getFunctionName(cast<FunctionType>(Ty));
   case Type::IntegerTyID: {
     unsigned NumBits = cast<IntegerType>(Ty)->getBitWidth();
     if (NumBits == 1)
@@ -1803,9 +1805,15 @@ void CWriter::generateHeader(Module &M) {
   Out << "#include <limits.h>\n";      // With overflow intrinsics support.
   Out << "#include <stdint.h>\n";      // Sized integer support
   Out << "#include <math.h>\n";        // definitions for some math functions and numeric constants
-  Out << "#include <APInt-C.h>\n";     // Implementations of many llvm intrinsics
   // Provide a definition for `bool' if not compiling with a C++ compiler.
-  Out << "#ifndef __cplusplus\ntypedef unsigned char bool;\n#endif\n";
+  // Must come before <APInt-C.h> (which pulls in <stdbool.h>) to avoid a
+  // conflicting `bool' typedef.
+  Out << "#ifndef __cplusplus\n"
+      << "#ifndef bool\n"
+      << "typedef unsigned char bool;\n"
+      << "#endif\n"
+      << "#endif\n";
+  Out << "#include <APInt-C.h>\n";     // Implementations of many llvm intrinsics
   Out << "\n";
 
   generateCompilerSpecificCode(Out, TD);
@@ -1944,6 +1952,9 @@ void CWriter::generateHeader(Module &M) {
         I->getName() == "powf" ||
         I->getName() == "sqrt" ||
         I->getName() == "sqrtf" ||
+        I->getName() == "memcpy" ||
+        I->getName() == "memmove" ||
+        I->getName() == "memset" ||
         I->getName() == "trunc" ||
         I->getName() == "truncf" ||
         I->getName() == "rint" ||
@@ -2758,13 +2769,14 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
 
   Out << "\n/* Function definitions */\n";
 
-  for (DenseMap<std::pair<FunctionType*, std::pair<AttributeSet, CallingConv::ID> >, unsigned>::iterator
-       I = UnnamedFunctionIDs.begin(), E = UnnamedFunctionIDs.end();
-       I != E; ++I) {
-    Out << '\n';
-    std::pair<FunctionType*, std::pair<AttributeSet, CallingConv::ID> > F = I->first;
+  // DenseMap iteration order depends on the addresses of the LLVM types.
+  std::vector<decltype(UnnamedFunctionIDs)::key_type> FunctionSignatures(NextFunctionNumber);
+  for (const auto &Entry : UnnamedFunctionIDs)
+    FunctionSignatures[Entry.second - 1] = Entry.first;
+  for (const auto &F : FunctionSignatures) {
     if (F.second.first == AttributeSet() && F.second.second == CallingConv::C)
         if (!TypesPrinted.insert(F.first).second) continue; // already printed this above
+    Out << '\n';
     printFunctionDeclaration(Out, F.first, F.second);
   }
 
@@ -4119,117 +4131,91 @@ static std::string gccifyAsm(std::string asmstr) {
   return asmstr;
 }
 
-//TODO: assumptions about what consume arguments from the call are likely wrong
-//      handle communitivity
 void CWriter::visitInlineAsm(CallInst &CI) {
-  InlineAsm* as = cast<InlineAsm>(CI.getCalledValue());
-  InlineAsm::ConstraintInfoVector Constraints = as->ParseConstraints();
+  InlineAsm *Asm = cast<InlineAsm>(CI.getCalledValue());
+  const auto Constraints = Asm->ParseConstraints();
+  if (Constraints.empty() && !Asm->getConstraintString().empty())
+    report_fatal_error("CBE could not parse inline asm constraints");
 
-  std::vector<std::pair<Value*, int> > ResultVals;
-  if (CI.getType() == Type::getVoidTy(CI.getContext()))
-    ;
-  else if (StructType *ST = dyn_cast<StructType>(CI.getType())) {
-    for (unsigned i = 0, e = ST->getNumElements(); i != e; ++i)
-      ResultVals.push_back(std::make_pair(&CI, (int)i));
-  } else {
-    ResultVals.push_back(std::make_pair(&CI, -1));
-  }
-
-  // Fix up the asm string for gcc and emit it.
-  Out << "__asm__ volatile (\"" << gccifyAsm(as->getAsmString()) << "\"\n";
-  Out << "        :";
-
-  unsigned ValueCount = 0;
-  bool IsFirst = true;
-
-  // Convert over all the output constraints.
-  for (InlineAsm::ConstraintInfoVector::iterator I = Constraints.begin(),
-       E = Constraints.end(); I != E; ++I) {
-
-    if (I->Type != InlineAsm::isOutput) {
-      ++ValueCount;
-      continue;  // Ignore non-output constraints.
-    }
-
-    assert(I->Codes.size() == 1 && "Too many asm constraint codes to handle");
-    std::string C = InterpretASMConstraint(*I);
-    if (C.empty()) continue;
-
-    if (!IsFirst) {
+  auto *ResultStruct = dyn_cast<StructType>(CI.getType());
+  const unsigned ResultCount = CI.getType()->isVoidTy() ? 0 :
+      (ResultStruct ? ResultStruct->getNumElements() : 1);
+  unsigned NextResult = 0;
+  unsigned NextArgument = 0;
+  bool First = true;
+  auto EmitSeparator = [&]() {
+    if (!First)
       Out << ", ";
-      IsFirst = false;
+    First = false;
+  };
+  auto GetArgument = [&]() {
+    if (NextArgument >= CI.getNumArgOperands())
+      report_fatal_error("CBE inline asm argument count mismatch");
+    return CI.getArgOperand(NextArgument++);
+  };
+  auto GetConstraintCode = [](const InlineAsm::ConstraintInfo &Constraint) {
+    if (Constraint.isMultipleAlternative || Constraint.Codes.empty())
+      report_fatal_error("CBE cannot emit this inline asm constraint");
+    std::string Code;
+    for (const auto &Part : Constraint.Codes)
+      Code += Part;
+    return Code;
+  };
+
+  Out << "__asm__";
+  if (Asm->hasSideEffects())
+    Out << " volatile";
+  Out << " (\"" << gccifyAsm(Asm->getAsmString()) << "\"\n        :";
+
+  for (const auto &Constraint : Constraints) {
+    if (Constraint.Type != InlineAsm::isOutput)
+      continue;
+    EmitSeparator();
+    Out << "\"=" << (Constraint.isEarlyClobber ? "&" : "")
+        << GetConstraintCode(Constraint) << "\"(";
+    if (Constraint.isIndirect) {
+      writeOperandDeref(GetArgument());
+    } else {
+      if (NextResult >= ResultCount)
+        report_fatal_error("CBE inline asm result count mismatch");
+      Out << GetValueName(&CI);
+      if (ResultStruct)
+        Out << ".field" << NextResult;
+      ++NextResult;
     }
-
-    // Unpack the dest.
-    Value *DestVal;
-    int DestValNo = -1;
-
-    if (ValueCount < ResultVals.size()) {
-      DestVal = ResultVals[ValueCount].first;
-      DestValNo = ResultVals[ValueCount].second;
-    } else
-      DestVal = CI.getArgOperand(ValueCount-ResultVals.size());
-
-    if (I->isEarlyClobber)
-      C = "&"+C;
-
-    Out << "\"=" << C << "\"(" << GetValueName(DestVal);
-    if (DestValNo != -1)
-      Out << ".field" << DestValNo; // Multiple retvals.
     Out << ")";
-    ++ValueCount;
   }
 
-
-  // Convert over all the input constraints.
   Out << "\n        :";
-  IsFirst = true;
-  ValueCount = 0;
-  for (InlineAsm::ConstraintInfoVector::iterator I = Constraints.begin(),
-       E = Constraints.end(); I != E; ++I) {
-    if (I->Type != InlineAsm::isInput) {
-      ++ValueCount;
-      continue;  // Ignore non-input constraints.
-    }
-
-    assert(I->Codes.size() == 1 && "Too many asm constraint codes to handle");
-    std::string C = InterpretASMConstraint(*I);
-    if (C.empty()) continue;
-
-    if (!IsFirst) {
-      Out << ", ";
-      IsFirst = false;
-    }
-
-    assert(ValueCount >= ResultVals.size() && "Input can't refer to result");
-    Value *SrcVal = CI.getArgOperand(ValueCount-ResultVals.size());
-
-    Out << "\"" << C << "\"(";
-    if (!I->isIndirect)
-      writeOperand(SrcVal);
+  First = true;
+  for (const auto &Constraint : Constraints) {
+    if (Constraint.Type != InlineAsm::isInput)
+      continue;
+    EmitSeparator();
+    Out << "\"" << (Constraint.isCommutative ? "%" : "")
+        << GetConstraintCode(Constraint) << "\"(";
+    Value *Argument = GetArgument();
+    if (Constraint.isIndirect)
+      writeOperandDeref(Argument);
     else
-      writeOperandDeref(SrcVal);
+      writeOperand(Argument);
     Out << ")";
   }
 
-  // Convert over the clobber constraints.
-  IsFirst = true;
-  for (InlineAsm::ConstraintInfoVector::iterator I = Constraints.begin(),
-       E = Constraints.end(); I != E; ++I) {
-    if (I->Type != InlineAsm::isClobber)
-      continue;  // Ignore non-input constraints.
-
-    assert(I->Codes.size() == 1 && "Too many asm constraint codes to handle");
-    std::string C = InterpretASMConstraint(*I);
-    if (C.empty()) continue;
-
-    if (!IsFirst) {
-      Out << ", ";
-      IsFirst = false;
-    }
-
-    Out << '\"' << C << '"';
+  First = true;
+  for (const auto &Constraint : Constraints) {
+    if (Constraint.Type != InlineAsm::isClobber)
+      continue;
+    if (First)
+      Out << "\n        :";
+    EmitSeparator();
+    std::string Code = GetConstraintCode(Constraint);
+    if (Code.size() > 2 && Code.front() == '{' && Code.back() == '}')
+      Code = Code.substr(1, Code.size() - 2);
+    Out << '\"' << Code << '\"';
   }
+  if (NextArgument != CI.getNumArgOperands() || NextResult != ResultCount)
+    report_fatal_error("CBE inline asm operand count mismatch");
 
   Out << ")";
 }
@@ -4258,10 +4244,11 @@ void CWriter::printGEPExpression(Value *Ptr, gep_type_iterator I,
   // Find out if the last index is into a vector.  If so, we have to print this
   // specially.  Since vectors can't have elements of indexable type, only the
   // last index could possibly be of a vector element.
-  VectorType *LastIndexIsVector = 0;
-  {
-    for (gep_type_iterator TmpI = I; TmpI != E; ++TmpI)
-      LastIndexIsVector = dyn_cast<VectorType>(TmpI.getIndexedType());
+  VectorType *LastIndexIsVector = nullptr;
+  Type *Outer = nullptr;
+  for (auto It = I; It != E; ++It) {
+    LastIndexIsVector = dyn_cast_or_null<VectorType>(Outer);
+    Outer = It.getIndexedType();
   }
 
   Out << "(";
@@ -4278,12 +4265,20 @@ void CWriter::printGEPExpression(Value *Ptr, gep_type_iterator I,
 
   Out << '&';
 
+  // The first index steps between source elements without descending into one.
+  // For later indices, use the previous index's result as the container.
+  Type *ContainerTy = I.getIndexedType();
+
   // If the first index is 0 (very typical) we can do a number of
   // simplifications to clean up the code.
   Value *FirstOp = I.getOperand();
   if (!isa<Constant>(FirstOp) || !cast<Constant>(FirstOp)->isNullValue()) {
     // First index isn't simple, print it the hard way.
     writeOperand(Ptr);
+    Out << '[';
+    writeOperandWithCast(FirstOp, Instruction::GetElementPtr);
+    Out << ']';
+    ++I;  // Skip the first index.
   } else {
     ++I;  // Skip the zero index.
 
@@ -4291,7 +4286,7 @@ void CWriter::printGEPExpression(Value *Ptr, gep_type_iterator I,
     // exposed, like a global, avoid emitting (&foo)[0], just emit foo instead.
     if (isAddressExposed(Ptr)) {
       writeOperandInternal(Ptr);
-    } else if (I != E && I.getIndexedType()->isStructTy()) {
+    } else if (I != E && I.isStruct()) {
       // If we didn't already emit the first operand, see if we can print it as
       // P->f instead of "P[0].f"
       writeOperand(Ptr);
@@ -4299,6 +4294,7 @@ void CWriter::printGEPExpression(Value *Ptr, gep_type_iterator I,
         Out << "->field" << CI->getZExtValue();
       else
         Out << "[0].field" << GetValueName(I.getOperand());
+      ContainerTy = I.getIndexedType();
       ++I;  // eat the struct index as well.
     } else {
       // Instead of emitting P[0][1], emit (*P)[1], which is more idiomatic.
@@ -4310,20 +4306,17 @@ void CWriter::printGEPExpression(Value *Ptr, gep_type_iterator I,
 
   for (; I != E; ++I) {
     assert(I.getOperand()->getType()->isIntegerTy()); // TODO: indexing a Vector with a Vector is valid, but we don't support it here
-    if (I.getIndexedType()->isStructTy()) {
+    if (I.isStruct()) {
+      // LLVM 4.0's iterator reports struct-field steps via isStruct().
       if (ConstantInt *CI = dyn_cast<ConstantInt>(I.getOperand()))
         Out << ".field" << CI->getZExtValue();
       else
         Out << ".field" << GetValueName(I.getOperand());
-    } else if (I.getIndexedType()->isArrayTy()) {
+    } else if (ContainerTy->isArrayTy()) {
       Out << ".array[";
       writeOperandWithCast(I.getOperand(), Instruction::GetElementPtr);
       Out << ']';
-    } else if (!I.getIndexedType()->isVectorTy()) {
-      Out << '[';
-      writeOperandWithCast(I.getOperand(), Instruction::GetElementPtr);
-      Out << ']';
-    } else {
+    } else if (ContainerTy->isVectorTy()) {
       // If the last index is into a vector, then print it out as "+j)".  This
       // works with the 'LastIndexIsVector' code above.
       if (isa<Constant>(I.getOperand()) &&
@@ -4334,7 +4327,13 @@ void CWriter::printGEPExpression(Value *Ptr, gep_type_iterator I,
         writeOperandWithCast(I.getOperand(), Instruction::GetElementPtr);
         Out << "))";
       }
+    } else {
+      Out << '[';
+      writeOperandWithCast(I.getOperand(), Instruction::GetElementPtr);
+      Out << ']';
     }
+
+    ContainerTy = I.getIndexedType();
   }
   Out << ")";
 }
